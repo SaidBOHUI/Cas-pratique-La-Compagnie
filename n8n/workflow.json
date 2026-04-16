@@ -1,0 +1,92 @@
+{
+  "name": "Ops Assistant — Flight Incidents Pipeline",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "minutes", "minutesInterval": 15 }]
+        }
+      },
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "url": "={{ $env.JSON_SOURCE_URL || 'http://localhost:8000/data/flights.json' }}",
+        "options": {}
+      },
+      "name": "Load JSON Data",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [220, 0]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO flights (flight_number, scheduled_departure, origin, destination, status, actual_departure)\nVALUES ('{{ $json.flight_number }}', '{{ $json.scheduled_departure }}', '{{ $json.origin }}', '{{ $json.destination }}', '{{ $json.status }}', {{ $json.actual_departure ? \"'\" + $json.actual_departure + \"'\" : 'NULL' }})\nON CONFLICT (flight_number, scheduled_departure)\nDO UPDATE SET\n  status = EXCLUDED.status,\n  actual_departure = EXCLUDED.actual_departure,\n  updated_at = NOW();",
+        "options": {}
+      },
+      "name": "Upsert Postgres",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [440, 0],
+      "credentials": {
+        "postgres": { "id": "REPLACE_WITH_YOUR_CREDENTIAL_ID", "name": "Ops Postgres" }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.API_BASE_URL || 'http://localhost:8000' }}/ai/analyze",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-API-Key", "value": "={{ $env.OPS_API_KEY }}" }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "incident_id", "value": "={{ $json.incident_id }}" },
+            { "name": "description", "value": "={{ $json.description }}" }
+          ]
+        },
+        "options": {
+          "retry": { "maxTries": 3, "retryInterval": 2000 }
+        }
+      },
+      "name": "Analyze via AI API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [660, 0]
+    },
+    {
+      "parameters": {
+        "channel": "#ops-alerts",
+        "text": "=:rotating_light: *Incident Alert — {{ $json.insight.normalized_category }}*\n\n*Flight:* {{ $json.flight_number || 'N/A' }}\n*Summary:* {{ $json.insight.ops_summary }}\n*Action:* {{ $json.insight.recommended_action }}\n*Confidence:* {{ ($json.insight.confidence_score * 100).toFixed(0) }}%",
+        "otherOptions": {}
+      },
+      "name": "Slack Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [880, 0],
+      "credentials": {
+        "slackApi": { "id": "REPLACE_WITH_YOUR_CREDENTIAL_ID", "name": "Ops Slack" }
+      },
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": { "main": [[{ "node": "Load JSON Data", "type": "main", "index": 0 }]] },
+    "Load JSON Data": { "main": [[{ "node": "Upsert Postgres", "type": "main", "index": 0 }]] },
+    "Upsert Postgres": { "main": [[{ "node": "Analyze via AI API", "type": "main", "index": 0 }]] },
+    "Analyze via AI API": { "main": [[{ "node": "Slack Alert", "type": "main", "index": 0 }]] }
+  },
+  "settings": {
+    "errorWorkflow": "",
+    "saveManualExecutions": true,
+    "executionOrder": "v1"
+  }
+}

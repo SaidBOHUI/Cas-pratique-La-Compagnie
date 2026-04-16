@@ -1,0 +1,40 @@
+# ============================================================================
+# docker-compose.yml — Stack locale de développement
+# ============================================================================
+# Usage : docker compose up -d
+# Sur Coolify, chaque service est déployé séparément → ce fichier
+# sert uniquement au dev local et aux tests.
+# ============================================================================
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ops_assistant
+      POSTGRES_USER: ops
+      POSTGRES_PASSWORD: ops_dev_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql
+      - ./db/seed.sql:/docker-entrypoint-initdb.d/02-seed.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ops -d ops_assistant"]
+      interval: 5s
+      retries: 5
+
+  api:
+    build: ./api
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql://ops:ops_dev_password@postgres:5432/ops_assistant
+      OPS_API_KEY: dev-key-123
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:
