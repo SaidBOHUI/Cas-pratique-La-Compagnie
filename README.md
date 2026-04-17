@@ -1,5 +1,30 @@
 # CAS PRATIQUE — Développeur Workflow IA Junior
 
+## Infrastructure de déploiement
+
+Le projet est déployé sur une infrastructure auto-hébergée via **Coolify** (PaaS open-source) sur un serveur **Hetzner**. Tous les services tournent en interne :
+
+| Service | URL / Accès | Hébergement |
+|---------|-------------|-------------|
+| Coolify | Dashboard interne | Hetzner (auto-hébergé) |
+| n8n | `https://n8n.sbohui.fr` | Stack Docker dans Coolify |
+| API FastAPI | `https://app.sbohui.fr` | Container Docker dans Coolify |
+| Postgres | Réseau Docker interne | Service séparé dans Coolify |
+
+### Credentials nécessaires pour tester
+
+| Variable | Où la configurer | Usage |
+|----------|-----------------|-------|
+| `DATABASE_URL` | Coolify → API → Environment Variables | Connexion Postgres (format: `postgresql://user:pwd@host:port/ops_assistant`) |
+| `OPENAI_API_KEY` | Coolify → API → Environment Variables | Appels GPT-4o pour l'analyse d'incidents |
+| `OPS_API_KEY` | Coolify → API → Environment Variables + n8n (en dur dans le node HTTP Request) | Authentification de l'endpoint `/ai/analyze` |
+| Credential Postgres (n8n) | n8n → Credentials → Postgres | Host: `sbohui.fr`, Port: `3000`, DB: `ops_assistant`, User/Pwd du service Postgres Coolify |
+| Credential OpenAI (n8n) | n8n → Credentials → OpenAI | Clé API OpenAI (utilisé dans le workflow webhook alternatif avec AI Agent) |
+
+> ⚠️ Aucun secret ne figure dans ce repo. Les credentials sont injectées via les variables d'environnement Coolify au runtime.
+
+---
+
 ## Partie A — SQL & Data
 
 ### A1. Modélisation (3 tables)
@@ -42,9 +67,9 @@ CREATE TABLE IF NOT EXISTS ai_insights (
 
 **Choix de conception :**
 
-- **UUID** comme clé primaire technique : évite les collisions en contexte distribué (n8n qui ingère en parallèle). Le coût en stockage est marginal.
-- **Clés naturelles UNIQUE** (`flight_id`, `incident_id`) : fondement de l'idempotence. Permet `INSERT ... ON CONFLICT DO NOTHING` — si le pipeline rejoue, pas de doublons.
-- **ON DELETE CASCADE** : un incident sans vol n'a pas de sens opérationnel. Même logique pour ai_insights → incidents.
+- **UUID** comme clé primaire technique : évite les collisions en contexte distribué (n8n qui ingère en parallèle).
+- **Clés naturelles UNIQUE** (`flight_id`, `incident_id`) : fondement de l'idempotence via `ON CONFLICT DO NOTHING`.
+- **ON DELETE CASCADE** : un incident sans vol n'a pas de sens opérationnel.
 - **CHECK sur severity** : garantit des valeurs métier cohérentes (1 à 5).
 
 ### A2. Requêtes SQL
@@ -53,10 +78,7 @@ CREATE TABLE IF NOT EXISTS ai_insights (
 
 ```sql
 SELECT
-    f.flight_id,
-    f.route,
-    f.sched_dep_utc,
-    f.actual_dep_utc,
+    f.flight_id, f.route, f.sched_dep_utc, f.actual_dep_utc,
     ROUND(EXTRACT(EPOCH FROM (f.actual_dep_utc - f.sched_dep_utc)) / 60)::INT AS delay_minutes
 FROM flights f
 WHERE f.actual_dep_utc IS NOT NULL
@@ -80,185 +102,164 @@ ORDER BY incident_count DESC, avg_severity DESC;
 ### Stratégie d'indexation
 
 ```sql
--- INDEX #1 (CRITIQUE) : clé étrangère incidents.flight_id
 CREATE INDEX idx_incidents_flight_id ON incidents (flight_id);
-
--- INDEX #2 (OPTIMISATION) : index partiel vols ayant décollé
-CREATE INDEX idx_flights_departed
-    ON flights (actual_dep_utc)
-    WHERE actual_dep_utc IS NOT NULL;
-
--- INDEX #3 : relation 1:1 ai_insights ↔ incidents
+CREATE INDEX idx_flights_departed ON flights (actual_dep_utc) WHERE actual_dep_utc IS NOT NULL;
 CREATE INDEX idx_ai_insights_incident_id ON ai_insights (incident_id);
 ```
 
 **Pourquoi ces index ?**
 
-L'index #1 sur `incidents(flight_id)` est le choix le plus critique. La Requête 2 fait un `JOIN flights ↔ incidents` puis agrège par route. Sans cet index, Postgres doit scanner l'intégralité de la table `incidents` pour résoudre la jointure. Il accélère aussi les `DELETE CASCADE` et les lookups ponctuels ("quels incidents pour ce vol ?").
+L'index #1 sur `incidents(flight_id)` est le choix le plus critique. La Requête 2 fait un `JOIN flights ↔ incidents` puis agrège par route. Sans cet index, Postgres doit scanner l'intégralité de la table incidents pour résoudre la jointure. Il accélère aussi les `DELETE CASCADE` et les lookups ponctuels.
 
-L'index #2 est un index partiel sur `actual_dep_utc` pour les vols ayant effectivement décollé. Il accélère le tri (`ORDER BY delay_minutes DESC`) de la Requête 1 via un Index Scan au lieu d'un Seq Scan + Sort.
+L'index #2 est un index partiel sur `actual_dep_utc` pour les vols ayant décollé. Il accélère le tri de la Requête 1 via un Index Scan au lieu d'un Seq Scan + Sort.
 
-> **Note** : dans une base historique, ~85-95% des vols ont décollé, donc le filtre `WHERE actual_dep_utc IS NOT NULL` n'exclut qu'une petite fraction. Le gain en compacité est modeste. L'intérêt réel est le tri pré-calculé.
+> **Note d'honnêteté** : dans une base historique, ~85-95% des vols ont décollé, donc le filtre partiel n'exclut qu'une petite fraction. Le gain en compacité est modeste — l'intérêt réel est le tri pré-calculé.
 
 **Que se passe-t-il à x100 en volume ?**
 
-À 500K vols et 2M incidents :
-- **Sans index #1** : le Hash Join pour la Requête 2 doit construire une hash table de 2M lignes en mémoire → temps de réponse en secondes, saturation RAM possible. **Avec l'index** : Postgres peut utiliser un Index Nested Loop efficace → le JOIN reste performant.
-- **Sans index #2** : la Requête 1 fait un Seq Scan de 500K lignes + Sort en mémoire. **Avec l'index** : Index Scan pré-trié → résultat quasi-instantané.
+À 500K vols et 2M incidents, sans index #1, le Hash Join pour la Requête 2 doit construire une hash table de 2M lignes en mémoire → temps de réponse en secondes. Avec l'index, Postgres peut utiliser un Index Nested Loop efficace → le JOIN reste performant.
 
 ---
 
 ## Partie B — API
 
+### Documentation interactive
+
+La documentation Swagger est générée automatiquement par FastAPI et accessible à :
+- **Swagger UI** : `https://app.sbohui.fr/docs`
+- **ReDoc** : `https://app.sbohui.fr/redoc`
+
 ### Endpoints
 
-**GET /ops/summary?date=YYYY-MM-DD**
+**GET /ops/summary?date=YYYY-MM-DD** *(public)*
 
-Retourne les vols retardés et incidents par route pour une date donnée.
+Retourne les vols retardés et incidents par route. Le paramètre `date` est optionnel — sans date, toutes les données sont retournées.
 
 ```json
-// Réponse 200 OK
 {
   "date": "2026-01-10",
+  "generated_at": "2026-04-17T01:56:13.238050",
   "delayed_flights": [
     {
       "flight_id": "LC123",
       "route": "ORY-EWR",
-      "sched_dep_utc": "2026-01-10T10:00:00Z",
-      "actual_dep_utc": "2026-01-10T10:42:00Z",
+      "sched_dep_utc": "2026-01-10T10:00:00+00:00",
+      "actual_dep_utc": "2026-01-10T10:42:00+00:00",
       "delay_minutes": 42
     }
   ],
   "incidents_by_route": [
-    {
-      "route": "ORY-EWR",
-      "incident_count": 2,
-      "avg_severity": 3.5
-    }
+    { "route": "ORY-EWR", "incident_count": 2, "avg_severity": 3.5 }
   ]
 }
-
-// Réponse 400 Bad Request (date invalide)
-{ "error": "Invalid date format. Expected YYYY-MM-DD." }
 ```
 
-**POST /ai/analyze?flight_id=LC123**
+**POST /ai/analyze?flight_id=LC123** *(protégé par API key)*
 
-Déclenche l'analyse LLM des incidents liés au vol spécifié.
+Analyse tous les incidents d'un vol via GPT-4o. Persiste automatiquement les résultats dans `ai_insights`. Idempotent : si un incident a déjà été analysé, retourne le résultat existant sans rappeler le LLM.
 
 ```json
-// Requête
-POST /ai/analyze?flight_id=LC123
-
-// Réponse 200 OK
 {
   "flight_id": "LC123",
   "insights": [
     {
       "incident_id": "INC45",
-      "normalized_category": "ground_ops",
-      "ops_summary": "Late baggage delivery causing passenger dissatisfaction on ORY-EWR flight.",
-      "recommended_action": "Escalate to ground handling supervisor. Review baggage SLA compliance.",
-      "confidence_score": 0.87
+      "description": "Late baggage delivery, passenger unhappy",
+      "insight": {
+        "normalized_category": "ground_ops",
+        "ops_summary": "Retard de livraison bagages causant l'insatisfaction d'un passager.",
+        "recommended_action": "Escalader au superviseur handling. Vérifier conformité SLA bagages.",
+        "confidence_score": 0.87
+      }
     }
   ],
   "model_used": "gpt-4o",
-  "analyzed_at": "2026-01-10T12:00:00Z"
+  "analyzed_at": "2026-04-17T02:00:00Z"
 }
-
-// Réponse 404
-{ "error": "Flight LC999 not found." }
-
-// Réponse 401
-{ "error": "Invalid or missing API key." }
 ```
 
 **Validation des entrées :**
 - `date` : regex `^\d{4}-\d{2}-\d{2}$` + vérification de validité
-- `flight_id` : vérification d'existence en base avant traitement
+- `flight_id` : vérification d'existence en base avant traitement (404 si absent)
 - `description` : minimum 10 caractères pour éviter les appels LLM inutiles
 
-**Gestion d'erreurs :**
-- 400 : paramètres invalides
-- 401 : API key manquante ou invalide
-- 404 : ressource non trouvée
-- 503 : base de données ou LLM indisponible → fallback règles métier
+**Gestion d'erreurs :** 400 (paramètres invalides), 401 (API key manquante), 404 (ressource non trouvée), 503 (DB ou LLM indisponible → fallback règles métier)
 
 ### Comment empêcher un utilisateur non autorisé de déclencher l'analyse IA ?
 
-Protection par **API Key** dans un header HTTP :
+Protection par **API Key** via le header `X-API-Key`. L'API vérifie ce header avant tout traitement sur `/ai/analyze`. La clé est stockée dans les variables d'environnement Coolify (jamais dans le code). L'endpoint `/ops/summary` reste public car il est en lecture seule, sans coût externe.
 
-```
-X-API-Key: ops-secret-key-2025
-```
-
-L'API vérifie ce header avant tout traitement sur `/ai/analyze`. La clé est stockée dans les variables d'environnement (jamais dans le code). Dans n8n, elle est configurée dans les credentials (chiffrées).
-
-**Évolution possible** : pour un contexte entreprise, on migrerait vers OAuth2/JWT avec expiration, scopes de permission (`read:ops`, `write:analyze`), et rate limiting par utilisateur.
+**Évolution possible** : OAuth2/JWT avec expiration, scopes (`read:ops`, `write:analyze`), et rate limiting.
 
 ---
 
 ## Partie C — Workflow n8n
 
-### Architecture : 3 workflows
+### Architecture : 4 workflows
 
-**WF1 — Rapport Matinal Ops** (Schedule → Postgres → Slack)
+**Pipeline Ops — Analyse IA** *(workflow principal)*
 
-| Node | Type | Rôle |
-|------|------|------|
-| Morning Schedule | Schedule Trigger | Cron `0 7 * * 1-5` (lun-ven 7h) |
-| Fetch Yesterday Insights | Postgres | Requête : incidents analysés dans les dernières 24h |
-| Slack Morning Report | Slack | Message formaté avec récap des incidents |
-
-**WF2 — Formulaire Incident (Simulateur)** (Form → HTTP Request)
+```
+Formulaire (flight_id) → POST /ai/analyze?flight_id=... → Slack Alert
+```
 
 | Node | Type | Rôle |
 |------|------|------|
-| Formulaire Incident | Form Trigger | Formulaire web : flight_id, sévérité (dropdown 1-5), description, date incident |
-| Envoyer au Pipeline | HTTP Request | POST vers le webhook du WF3 avec `incident_id` auto-généré |
+| Formulaire | Form Trigger | L'utilisateur saisit un `flight_id` |
+| Appel API IA | HTTP Request (POST) | Appelle l'API avec header `X-API-Key` |
+| Slack Alert | Slack | Message formaté avec catégorie, résumé, action, confiance |
 
-*Ce workflow simule une plateforme externe de signalement d'incidents.*
+**Pipeline Ops — Summary Dashboard**
 
-**WF3 — Pipeline Incident** (Webhook → Postgres → IA → Slack)
+```
+Formulaire Date (datePicker) → GET /ops/summary?date=... → Slack Rapport
+```
 
 | Node | Type | Rôle |
 |------|------|------|
-| Webhook Trigger | Webhook | Reçoit le JSON incident en POST `/ops-ingest` |
-| Upsert Postgres | Postgres | INSERT avec requête paramétrée ($1, $2...) et ON CONFLICT |
-| Analyse IA | Information Extractor | Extrait normalized_category, ops_summary, recommended_action, confidence_score |
-| OpenAI Chat Model | LLM sub-node | GPT-4o connecté à l'Information Extractor |
-| Slack Alert | Slack | Alerte temps réel formatée |
+| Formulaire Date | Form Trigger | L'utilisateur saisit une date |
+| Appel API Summary | HTTP Request (GET) | Récupère le résumé opérationnel |
+| Slack Rapport | Slack | Rapport formaté : vols retardés + incidents par route |
+
+**Incident form simulation (bonus webhook)** *(simule une plateforme externe)*
+
+```
+Formulaire Incident → POST webhook /ops-ingest (vers le workflow webhook)
+```
+
+Simule la soumission d'un incident depuis une plateforme externe. Les champs `incident_id` et `created_at_utc` sont auto-générés.
+
+**Incident creation (bonus Webhook)** *(traitement temps réel)*
+
+```
+Webhook /ops-ingest → Upsert Postgres → POST /ai/analyze → Slack Alert
+```
+
+Reçoit un incident en push, l'insère en base avec requête paramétrée (protection injection SQL), puis appelle l'API IA pour analyse et notification.
 
 ### Comment garantir l'idempotence ?
 
-L'insertion utilise `ON CONFLICT (incident_id) DO NOTHING` :
+**Côté n8n (Upsert Postgres)** : la requête utilise `ON CONFLICT (incident_id) DO NOTHING` avec des paramètres bindés ($1, $2...) via `queryReplacement`. Si le pipeline rejoue, pas de doublon.
 
 ```sql
 INSERT INTO incidents (incident_id, flight_id, severity, description, created_at_utc)
 SELECT $1, f.id, $3, $4, $5::timestamptz
-FROM flights f
-WHERE f.flight_id = $2
+FROM flights f WHERE f.flight_id = $2
 ON CONFLICT (incident_id) DO NOTHING
-RETURNING id::text, description;
+RETURNING *;
 ```
 
-Si le pipeline rejoue (crash, double trigger, retry automatique), le même `incident_id` ne produit pas de doublon. Les requêtes utilisent des **paramètres bindés** ($1, $2...) via l'option `queryReplacement` du node Postgres n8n, ce qui protège aussi contre les **injections SQL**.
+**Côté API** : `POST /ai/analyze` vérifie si un insight existe déjà avant d'appeler GPT. Si oui, il retourne le résultat existant.
+
+**Protection injection SQL** : les valeurs ne sont jamais interpolées dans le SQL. Elles passent par les query parameters natifs de Postgres (`$1`, `$2`...), qui échappent automatiquement les caractères spéciaux (apostrophes, guillemets).
 
 ### Que se passe-t-il si Slack est indisponible ?
 
-Stratégie en 3 niveaux :
-
-1. **Retry automatique** : le node Slack est configuré avec `retryOnFail: true`, `maxTries: 3`, `waitBetweenTries: 5000ms` (backoff).
-2. **Continue on fail** : `continueOnFail: true` — le pipeline ne bloque jamais sur une panne Slack. L'analyse IA est déjà persistée en base.
-3. **Monitoring** : les exécutions en erreur sont visibles dans l'historique n8n. Un workflow de monitoring peut retenter les alertes échouées.
-
-Le principe : **ne jamais perdre l'analyse** même si la notification échoue.
+Le node Slack est configuré avec `continueOnFail: true` et `retryOnFail: true` (3 tentatives, 5s entre chaque). Le pipeline ne bloque jamais — l'analyse IA est déjà persistée en base via l'API. Les exécutions en erreur sont visibles dans l'historique n8n.
 
 ### Où sont stockés les secrets n8n ?
 
-Les credentials (Postgres, OpenAI, Slack) sont stockées **chiffrées** dans la base interne de n8n. Elles ne sont jamais exportées en clair dans le JSON du workflow — l'export contient uniquement une référence (ID + nom).
-
-Pour les variables d'environnement (API keys, URLs), elles sont configurées dans Coolify/Azure et injectées au runtime, jamais committées dans le code.
+Les credentials (Postgres, OpenAI, Slack) sont **chiffrées** dans la base interne de n8n. L'export JSON ne contient qu'une référence (ID + nom), jamais les secrets. L'API key est configurée en dur dans le node HTTP Request (les variables d'environnement n8n nécessitent une configuration Enterprise).
 
 ---
 
@@ -267,8 +268,8 @@ Pour les variables d'environnement (API keys, URLs), elles sont configurées dan
 ### D1. Prompt système
 
 ```
-You are an aviation operations analyst. You extract structured incident data
-from descriptions.
+You are an aviation operations analyst. Given an incident description, extract
+structured information as JSON.
 
 RESPOND WITH ONLY valid JSON, no markdown, no explanation. Schema:
 {
@@ -287,27 +288,11 @@ RULES:
 - ops_summary must be in the same language as the input description
 ```
 
-**Choix de conception du prompt :**
-- **Enum fermé** de catégories : empêche le LLM d'inventer des catégories, facilite l'agrégation dashboard.
-- **confidence_score auto-évalué** : permet de router les cas < 0.6 vers une revue humaine.
-- **JSON strict** : pas de markdown, pas d'explication — parsing fiable.
-
-### Format JSON attendu
-
-```json
-{
-  "normalized_category": "ground_ops",
-  "ops_summary": "Late baggage delivery causing passenger dissatisfaction.",
-  "recommended_action": "Escalate to ground handling supervisor. Review baggage SLA.",
-  "confidence_score": 0.87
-}
-```
-
 ### Validation / Fallback
 
-1. **Validation JSON** : si le LLM ne retourne pas du JSON valide → fallback règles métier.
-2. **Validation schéma** : si `normalized_category` n'est pas dans l'enum, ou `confidence_score` hors [0,1] → fallback.
-3. **Timeout** : si le LLM ne répond pas en 30s → fallback.
+1. **Validation JSON** : si le LLM ne retourne pas du JSON valide → fallback règles métier
+2. **Validation Pydantic** : si `normalized_category` hors enum ou `confidence_score` hors [0,1] → fallback
+3. **Timeout 30s** : si le LLM ne répond pas → fallback
 
 **Fallback par règles métier** (keyword matching) :
 
@@ -315,56 +300,38 @@ RULES:
 rules = [
     (["hydraulic", "engine", "gear", "flap", "pressur"], "mechanical"),
     (["turbulence", "wind", "storm", "ice", "weather"],  "weather"),
-    (["medical", "allerg", "faint", "sick"],              "pax_medical"),
-    (["unruly", "intoxicat", "fight", "refus"],           "pax_behavior"),
-    (["security", "unattended", "threat", "bomb"],        "security"),
-    (["bird", "strike", "ingestion"],                     "bird_strike"),
-    (["baggage", "gate", "ramp", "ground", "delay"],      "ground_ops"),
+    (["medical", "allerg", "faint", "sick", "vomi"],     "pax_medical"),
+    (["unruly", "intoxicat", "fight", "refus"],          "pax_behavior"),
+    (["security", "unattended", "threat", "bomb"],       "security"),
+    (["bird", "strike", "ingestion"],                    "bird_strike"),
+    (["baggage", "bag", "gate", "ramp", "ground"],       "ground_ops"),
 ]
 ```
 
-Le fallback retourne toujours `confidence_score: 0.3` et le tag `[FALLBACK]` dans le summary.
+Le fallback retourne `confidence_score: 0.3` et le tag `[FALLBACK]`.
 
 ### Exemple d'incident piège
 
 > "ok so basically the thing happened again, you know, like last time with the stuff on the left side, John said it was fine but idk lol"
 
-**Pourquoi c'est piège :**
-- Aucun terme technique aéro → le LLM pourrait halluciner une catégorie
-- Référence à un événement passé non fourni ("like last time")
-- Langage informel, ambiguïté totale
+**Pourquoi c'est piège** : aucun terme technique, référence à un événement inconnu, langage informel. Le LLM pourrait halluciner une catégorie.
 
-**Ce que le système devrait retourner :**
-```json
-{
-  "normalized_category": "other",
-  "ops_summary": "Vague report referencing a recurring issue. No technical detail.",
-  "recommended_action": "Request clarification from reporting party.",
-  "confidence_score": 0.2
-}
-```
-
-**Protection** : le prompt impose `confidence_score` < 0.6 si ambiguïté et 0.1 si incohérent. Le pipeline peut filtrer les résultats à faible confiance pour revue humaine.
+**Protection** : le prompt impose `confidence_score` < 0.6 si ambigu et 0.1 si incohérent. Le pipeline filtre les résultats à faible confiance pour revue humaine.
 
 ### D2. Choix : Option B — Règles métiers + fallback LLM
 
-**Justification :**
-
 | Critère | Règles + LLM | Modèle DL custom |
 |---------|-------------|------------------|
-| Données d'entraînement | Aucune nécessaire | Milliers d'incidents labellisés |
+| Données d'entraînement | Aucune | Milliers d'incidents labellisés |
 | Temps de mise en prod | Heures | Semaines/mois |
-| Explicabilité | Totale (prompt + règles visibles) | Boîte noire |
-| Maintenance | Modifier le prompt ou une règle | Re-entraîner le modèle |
-| Coût | ~0.003$/incident (API GPT) | GPU, MLOps, monitoring de drift |
+| Explicabilité | Totale | Boîte noire |
+| Coût | ~0.003$/incident | GPU, MLOps, monitoring drift |
 | Résilience | Fallback si LLM down | Pas de fallback naturel |
 | Auditabilité | Chaque décision traçable | Difficile à auditer |
 
-**Pourquoi c'est plus pertinent qu'un modèle deep learning complexe ?**
+**Pourquoi plus pertinent qu'un deep learning complexe ?**
 
-Dans un contexte aéronautique, l'explicabilité et l'auditabilité sont des exigences réglementaires (EASA, FAA). Un système dont chaque décision est traçable (prompt versionné + score de confiance + fallback déterministe) est infiniment plus défendable qu'un réseau de neurones opaque.
-
-De plus, pour un prototype, les règles métier + LLM se mettent en production en quelques heures sans données d'entraînement. Un modèle ML custom nécessiterait des semaines de collecte, labellisation, entraînement et validation — disproportionné pour la phase actuelle.
+Dans un contexte aéronautique, l'explicabilité et l'auditabilité sont des exigences réglementaires (EASA, FAA). Un système traçable (prompt versionné + score de confiance + fallback déterministe) est plus défendable qu'un réseau de neurones opaque. Pour un prototype, les règles + LLM se déploient en heures sans données d'entraînement.
 
 ---
 
@@ -380,7 +347,6 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
 
 FROM python:3.12-slim
-# Sécurité : pas de root en runtime
 RUN useradd --create-home appuser
 WORKDIR /app
 COPY --from=builder /install /usr/local
@@ -388,42 +354,33 @@ COPY . .
 EXPOSE 8000
 USER appuser
 
-# Health check pour Coolify/Kubernetes
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')" || exit 1
 
-# uvicorn en mode production
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
 ```
 
-### Déploiement Azure
+### Déploiement actuel (Coolify) vs Azure
 
-| Service | Solution Azure | Rôle |
-|---------|---------------|------|
-| Postgres | Azure Database for PostgreSQL | Managed, backups automatiques, scaling |
-| API FastAPI | Azure Container Apps | Serverless containers, auto-scaling |
-| n8n | Azure Container Apps (ou VM) | Orchestration workflows |
-| Secrets | Azure Key Vault | Stockage chiffré des secrets |
+| | Coolify (actuel) | Azure (cible) |
+|---|---|---|
+| Postgres | Service Docker dans Coolify | Azure Database for PostgreSQL |
+| API | Container déployé depuis GitHub | Azure Container Apps |
+| n8n | Stack Docker (n8n + Postgres interne) | Azure Container Apps ou VM |
+| Secrets | Variables d'env Coolify | Azure Key Vault |
+| Proxy | Traefik (intégré Coolify) | Azure Application Gateway |
 
-**Kubernetes (conceptuel)** : chaque service tourne dans un pod séparé. Un Deployment avec 2+ replicas pour l'API garantit la haute disponibilité. Les secrets sont injectés via des Kubernetes Secrets référencés comme variables d'environnement, jamais buildés dans l'image Docker.
+**Kubernetes (conceptuel)** : chaque service tourne dans un pod séparé. Un Deployment avec 2+ replicas pour l'API garantit la haute disponibilité. Les secrets sont injectés via Kubernetes Secrets, jamais buildés dans l'image Docker.
 
 ### Où stockez-vous les secrets ?
 
-| Secret | Stockage | Rotation |
-|--------|----------|----------|
-| `DATABASE_URL` | Azure Key Vault / Coolify env vars | À chaque rotation mot de passe DB |
-| `OPENAI_API_KEY` | Azure Key Vault / Coolify env vars | Selon politique OpenAI |
-| `OPS_API_KEY` | Azure Key Vault / Coolify env vars | Trimestrielle |
-| `SLACK_WEBHOOK_URL` | n8n credentials (chiffré) | À chaque changement de channel |
-
-**Principe** : les secrets sont injectés comme variables d'environnement au runtime, jamais committés dans le code ni buildés dans l'image Docker. Le `.env.example` documente les variables attendues sans valeurs.
+| Secret | Coolify | Azure |
+|--------|---------|-------|
+| `DATABASE_URL` | Environment Variables du service | Key Vault |
+| `OPENAI_API_KEY` | Environment Variables du service | Key Vault |
+| `OPS_API_KEY` | Environment Variables + n8n node | Key Vault |
+| Credentials n8n | Chiffrées dans la base interne n8n | Idem |
 
 ### Que se passe-t-il lors d'un redéploiement ?
 
-Avec Azure Container Apps ou Kubernetes, un **rolling update** remplace les pods un par un :
-1. Un nouveau pod démarre avec la nouvelle image
-2. Le health check (`/health`) vérifie que le pod est prêt
-3. Le traffic est routé vers le nouveau pod
-4. L'ancien pod est arrêté
-
-Résultat : **zéro downtime**. Les secrets sont re-lus depuis Key Vault au démarrage du nouveau pod — pas besoin de rebuild si seul un secret change.
+Coolify effectue un **rolling update** : le nouveau container démarre, le health check (`/health`) vérifie la connectivité DB, puis le proxy redirige le trafic. L'ancien container est arrêté. Les secrets sont relus depuis les variables d'environnement au démarrage — pas besoin de rebuild si seul un secret change. Résultat : **zéro downtime**.

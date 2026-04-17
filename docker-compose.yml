@@ -2,8 +2,8 @@
 # docker-compose.yml — Stack locale de développement
 # ============================================================================
 # Usage : docker compose up -d
-# Sur Coolify, chaque service est déployé séparément → ce fichier
-# sert uniquement au dev local et aux tests.
+# En production, les services sont déployés séparément via Coolify.
+# Ce fichier sert uniquement au dev local et aux tests.
 # ============================================================================
 
 services:
@@ -12,7 +12,7 @@ services:
     environment:
       POSTGRES_DB: ops_assistant
       POSTGRES_USER: ops
-      POSTGRES_PASSWORD: ops_dev_password
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ops_dev_password}
     ports:
       - "5432:5432"
     volumes:
@@ -29,9 +29,10 @@ services:
     ports:
       - "8000:8000"
     environment:
-      DATABASE_URL: postgresql://ops:ops_dev_password@postgres:5432/ops_assistant
-      OPS_API_KEY: dev-key-123
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      DATABASE_URL: postgresql://ops:${POSTGRES_PASSWORD:-ops_dev_password}@postgres:5432/ops_assistant
+      OPS_API_KEY: ${OPS_API_KEY:-dev-key-change-me}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-gpt-4o}
     depends_on:
       postgres:
         condition: service_healthy

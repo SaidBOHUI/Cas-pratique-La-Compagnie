@@ -1,0 +1,108 @@
+{
+  "name": "Pipeline Ops — Summary Dashboard",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "Dashboard Ops — Résumé par date",
+        "formDescription": "Entrez une date pour consulter le résumé opérationnel : vols retardés et incidents par route.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "date",
+              "fieldType": "date",
+              "requiredField": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "form",
+      "name": "Formulaire Date",
+      "position": [
+        0,
+        0
+      ],
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "webhookId": "7de25743-36cf-4094-8182-76cd74ddc8bf"
+    },
+    {
+      "parameters": {
+        "url": "=https://app.sbohui.fr/ops/summary?date={{ $json['date'] }}",
+        "options": {}
+      },
+      "id": "api-summary",
+      "name": "Appel API Summary",
+      "position": [
+        304,
+        0
+      ],
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2
+    },
+    {
+      "parameters": {
+        "select": "user",
+        "user": {
+          "__rl": true,
+          "value": "@said",
+          "mode": "username"
+        },
+        "text": "=☕ *Rapport Ops — {{ $json.date }}*\n\n*Vols retardés (>30 min) :*\n{{ $json.delayed_flights && $json.delayed_flights.length > 0 ? $json.delayed_flights.map(f => '• ' + f.flight_id + ' (' + f.route + ') — ' + f.delay_minutes + ' min de retard').join('\\n') : 'Aucun vol retardé ✅' }}\n\n*Incidents par route :*\n{{ $json.incidents_by_route && $json.incidents_by_route.length > 0 ? $json.incidents_by_route.map(r => '• ' + r.route + ' : ' + r.incident_count + ' incident(s), sévérité moy. ' + r.avg_severity + '/5').join('\\n') : 'Aucun incident signalé ✅' }}",
+        "otherOptions": {}
+      },
+      "id": "slack",
+      "maxTries": 3,
+      "name": "Slack Rapport",
+      "position": [
+        608,
+        0
+      ],
+      "retryOnFail": true,
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "waitBetweenTries": 5000,
+      "webhookId": "b0411053-183f-4bcd-b9ab-51edefbce4ca",
+      "continueOnFail": true
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Appel API Summary": {
+      "main": [
+        [
+          {
+            "node": "Slack Rapport",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Formulaire Date": {
+      "main": [
+        [
+          {
+            "index": 0,
+            "node": "Appel API Summary",
+            "type": "main"
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": false
+  },
+  "versionId": "02697f4a-29ff-4593-b32b-a8eb0e5e96e6",
+  "meta": {
+    "instanceId": "a642d755fa0465337fe6192ac7cf1d215588120e0c3eaa1c3c57e244538ab34a"
+  },
+  "id": "31GmGbrPuRlSXnII",
+  "tags": []
+}

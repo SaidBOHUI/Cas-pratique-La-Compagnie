@@ -54,7 +54,7 @@ RULES:
 1. **Validation JSON** : Si le LLM ne retourne pas du JSON valide → fallback règles métier.
 2. **Validation Pydantic** : Si le JSON ne respecte pas le schéma (catégorie hors enum, score hors [0,1]) → fallback.
 3. **Seuil de confiance** : Si `confidence_score < 0.4` → tag `[NEEDS_REVIEW]` dans l'alerte Slack.
-4. **Timeout / erreur API** : Si Claude ne répond pas en 30s → fallback par règles à base de mots-clés (voir `fallback_classify()` dans `main.py`).
+4. **Timeout / erreur API** : Si le LLM ne répond pas en 30s → fallback par règles à base de mots-clés (voir `fallback_classify()` dans `main.py`).
 
 ---
 
@@ -66,7 +66,7 @@ RULES:
 | **Temps de mise en prod** | Heures | Semaines/mois |
 | **Explicabilité** | Totale (on voit le prompt, les règles, le score) | Boîte noire |
 | **Maintenance** | Modifier le prompt ou une règle | Re-entraîner le modèle |
-| **Coût** | ~0.003$/incident (API Claude) | GPU, MLOps, monitoring de drift |
+| **Coût** | ~0.003$/incident (API GPT-4o) | GPU, MLOps, monitoring de drift |
 | **Résilience** | Fallback règles si LLM down | Pas de fallback naturel |
 | **Auditabilité aviation** | Chaque décision est traçable | Difficile à auditer |
 

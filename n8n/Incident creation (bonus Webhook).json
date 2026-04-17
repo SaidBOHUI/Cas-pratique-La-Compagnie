@@ -1,0 +1,137 @@
+{
+  "name": "Incident creation (bonus Webhook)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ops-ingest",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "webhook",
+      "name": "Webhook",
+      "position": [
+        0,
+        0
+      ],
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "webhookId": "2d8e6451-7a48-416a-a4a7-fc89a105f0b3"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO incidents (incident_id, flight_id, severity, description, created_at_utc)\nSELECT $1, f.id, $3, $4, $5::timestamptz\nFROM flights f\nWHERE f.flight_id = $2\nON CONFLICT (incident_id) DO NOTHING\nRETURNING *;",
+        "options": {
+          "queryReplacement": "={{ [ $json.body.incident_id, $json.body.flight_id, $json.body.severity, $json.body.description, $json.body.created_at_utc ] }}"
+        }
+      },
+      "id": "upsert",
+      "name": "Upsert Postgres",
+      "position": [
+        272,
+        0
+      ],
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "credentials": {
+        "postgres": {
+          "id": "CY29xvDYXk3zfk9S",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://app.sbohui.fr/ai/analyze?flight_id={{ $('Webhook').item.json.body.flight_id }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-Key"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "api-ia",
+      "name": "Appel API IA",
+      "position": [
+        528,
+        0
+      ],
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2
+    },
+    {
+      "parameters": {
+        "text": "=🚨 *Nouvel Incident — Vol {{ $json.flight_id }}*\n\n{{ $json.insights ? $json.insights.map(i => '• *' + i.incident_id + '* — ' + i.insight.normalized_category + ' (confiance: ' + Math.round(i.insight.confidence_score * 100) + '%)\\n  ' + i.insight.ops_summary + '\\n  ➡️ ' + i.insight.recommended_action).join('\\n\\n') : 'Analyse en cours...' }}",
+        "otherOptions": {}
+      },
+      "id": "slack",
+      "maxTries": 3,
+      "name": "Slack Alert",
+      "position": [
+        784,
+        0
+      ],
+      "retryOnFail": true,
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "waitBetweenTries": 5000,
+      "webhookId": "697dbd28-d61c-4168-81e8-b5a434d61fb2",
+      "continueOnFail": true
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Appel API IA": {
+      "main": [
+        [
+          {
+            "index": 0,
+            "node": "Slack Alert",
+            "type": "main"
+          }
+        ]
+      ]
+    },
+    "Upsert Postgres": {
+      "main": [
+        [
+          {
+            "index": 0,
+            "node": "Appel API IA",
+            "type": "main"
+          }
+        ]
+      ]
+    },
+    "Webhook": {
+      "main": [
+        [
+          {
+            "index": 0,
+            "node": "Upsert Postgres",
+            "type": "main"
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": false
+  },
+  "versionId": "60177a82-7aad-4388-a316-bfeec861ee9a",
+  "meta": {
+    "instanceId": "a642d755fa0465337fe6192ac7cf1d215588120e0c3eaa1c3c57e244538ab34a"
+  },
+  "id": "2wVMGYpDN3pWy9aa",
+  "tags": []
+}

@@ -1,0 +1,111 @@
+{
+  "name": "Incident form simulation (bonus webhook)",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "Signalement Incident Aérien",
+        "formDescription": "Simulateur de plateforme externe — Remplissez ce formulaire pour déclencher le pipeline d'analyse.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "flight_id",
+              "placeholder": "LC123",
+              "requiredField": true
+            },
+            {
+              "fieldLabel": "Moment de l'incident (UTC)",
+              "fieldType": "date",
+              "requiredField": true
+            },
+            {
+              "fieldLabel": "severity",
+              "fieldType": "dropdown",
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "1"
+                  },
+                  {
+                    "option": "2"
+                  },
+                  {
+                    "option": "3"
+                  },
+                  {
+                    "option": "4"
+                  },
+                  {
+                    "option": "5"
+                  }
+                ]
+              },
+              "requiredField": true
+            },
+            {
+              "fieldLabel": "description",
+              "fieldType": "textarea",
+              "placeholder": "Décrivez l'incident en détail...",
+              "requiredField": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "form-trigger",
+      "name": "Formulaire Incident",
+      "position": [
+        0,
+        0
+      ],
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "webhookId": "56a1ca8b-4222-4a82-836c-47754e7b8aa0"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://n8n.sbohui.fr/webhook-test/ops-ingest",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"incident_id\": \"INC{{ String(Math.floor(Math.random() * 999)).padStart(3, '0') }}\",\n  \"flight_id\": \"{{ $json['flight_id'] }}\",\n  \"description\": \"{{ $json['description'] }}\",\n  \"severity\": {{ parseInt($json['severity']) }},\n  \"created_at_utc\": \"{{ $json[\"Moment de l'incident (UTC)\"] }}T00:00:00Z\"\n}",
+        "options": {}
+      },
+      "id": "send-webhook",
+      "name": "Envoyer au Pipeline",
+      "position": [
+        304,
+        0
+      ],
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Formulaire Incident": {
+      "main": [
+        [
+          {
+            "index": 0,
+            "node": "Envoyer au Pipeline",
+            "type": "main"
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": false
+  },
+  "versionId": "6be294e4-dff7-4088-ab46-51b1d16d0ef9",
+  "meta": {
+    "instanceId": "a642d755fa0465337fe6192ac7cf1d215588120e0c3eaa1c3c57e244538ab34a"
+  },
+  "id": "Kolt7Xf9FVIlTjRR",
+  "tags": []
+}

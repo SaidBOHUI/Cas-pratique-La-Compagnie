@@ -1,0 +1,117 @@
+{
+  "name": "Pipeline Ops — Analyse IA",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "Analyse Ops — Incidents par vol",
+        "formDescription": "Entrez un identifiant de vol pour lancer l'analyse IA de ses incidents.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "flight_id",
+              "placeholder": "LC123",
+              "requiredField": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "form",
+      "name": "Formulaire",
+      "position": [
+        80,
+        0
+      ],
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "webhookId": "3f5d0441-2060-488a-8c21-90116c920414"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://app.sbohui.fr/ai/analyze?flight_id={{ $json['flight_id'] }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-Key"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "api-ia",
+      "name": "Appel API IA",
+      "position": [
+        256,
+        0
+      ],
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2
+    },
+    {
+      "parameters": {
+        "select": "user",
+        "user": {
+          "__rl": true,
+          "mode": "username",
+          "value": ""
+        },
+        "text": "=🚨 *Analyse Ops — Vol {{ $json.flight_id }}*\n\n{{ $json.insights ? $json.insights.map(i => '• *' + i.incident_id + '* — ' + i.insight.normalized_category + ' (confiance: ' + Math.round(i.insight.confidence_score * 100) + '%)\\n  ' + i.insight.ops_summary + '\\n  ➡️ ' + i.insight.recommended_action).join('\\n\\n') : 'Aucun incident trouvé.' }}",
+        "otherOptions": {}
+      },
+      "id": "slack",
+      "maxTries": 3,
+      "name": "Slack Alert",
+      "position": [
+        432,
+        0
+      ],
+      "retryOnFail": true,
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "waitBetweenTries": 5000,
+      "webhookId": "8603e4b2-4a27-44e4-a2f4-b9f077422b94",
+      "continueOnFail": true
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Appel API IA": {
+      "main": [
+        [
+          {
+            "index": 0,
+            "node": "Slack Alert",
+            "type": "main"
+          }
+        ]
+      ]
+    },
+    "Formulaire": {
+      "main": [
+        [
+          {
+            "index": 0,
+            "node": "Appel API IA",
+            "type": "main"
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": false
+  },
+  "versionId": "99fe34ab-179c-437a-848b-97a95401468c",
+  "meta": {
+    "instanceId": "a642d755fa0465337fe6192ac7cf1d215588120e0c3eaa1c3c57e244538ab34a"
+  },
+  "id": "O9GfZU4kz6FFUl79",
+  "tags": []
+}
