@@ -1,16 +1,16 @@
 """
 API Ops Assistant — FastAPI
 Endpoints:
-  GET  /ops/summary   → Dashboard opérationnel (vols retardés + incidents par route)
-  POST /ai/analyze    → Analyse LLM d'un incident → JSON structuré
-  GET  /health        → Health check pour Coolify/Kubernetes
+  GET  /ops/summary?date=YYYY-MM-DD  → Dashboard opérationnel
+  POST /ai/analyze?flight_id=...     → Analyse LLM des incidents d'un vol
+  GET  /health                       → Health check
 """
 
 import os
 import json
 import logging
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, date
 from typing import Optional
 from uuid import UUID
 
@@ -18,7 +18,7 @@ import httpx
 import psycopg2
 import psycopg2.extras
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Security, Depends
+from fastapi import FastAPI, HTTPException, Security, Depends, Query
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 
@@ -29,9 +29,9 @@ load_dotenv()
 # ---------------------------------------------------------------------------
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://ops:ops@localhost:5432/ops_assistant")
 API_KEY = os.getenv("OPS_API_KEY", "dev-key-change-me")
-LLM_API_URL = os.getenv("LLM_API_URL", "https://api.anthropic.com/v1/messages")
-LLM_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
-LLM_MODEL = os.getenv("LLM_MODEL", "claude-sonnet-4-20250514")
+LLM_API_URL = os.getenv("LLM_API_URL", "https://api.openai.com/v1/chat/completions")
+LLM_API_KEY = os.getenv("OPENAI_API_KEY", "")
+LLM_MODEL = os.getenv("LLM_MODEL", "gpt-4o")
 PROMPT_VERSION = "v1"
 
 logging.basicConfig(level=logging.INFO)
@@ -41,12 +41,11 @@ logger = logging.getLogger(__name__)
 # Database helper
 # ---------------------------------------------------------------------------
 def get_conn():
-    """Return a psycopg2 connection. In production, use a connection pool."""
     return psycopg2.connect(DATABASE_URL, cursor_factory=psycopg2.extras.RealDictCursor)
 
 
 # ---------------------------------------------------------------------------
-# Auth — simple API key header
+# Auth
 # ---------------------------------------------------------------------------
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
@@ -59,21 +58,21 @@ async def verify_api_key(key: Optional[str] = Security(api_key_header)):
 # ---------------------------------------------------------------------------
 # Pydantic models
 # ---------------------------------------------------------------------------
-class AnalyzeRequest(BaseModel):
-    incident_id: UUID
-    description: str = Field(..., min_length=10)
-
 class AiInsight(BaseModel):
     normalized_category: str
     ops_summary: str
     recommended_action: str
     confidence_score: float = Field(ge=0, le=1)
 
-class AnalyzeResponse(BaseModel):
-    incident_id: UUID
+class IncidentAnalysis(BaseModel):
+    incident_id: str
+    description: str
     insight: AiInsight
+
+class AnalyzeResponse(BaseModel):
+    flight_id: str
+    insights: list[IncidentAnalysis]
     model_used: str
-    prompt_version: str
     analyzed_at: str
 
 
@@ -99,32 +98,30 @@ RULES:
 
 
 # ---------------------------------------------------------------------------
-# LLM call with fallback
+# LLM call (OpenAI) with fallback
 # ---------------------------------------------------------------------------
 async def call_llm(description: str) -> AiInsight:
-    """Call Claude API and parse structured response. Fallback on failure."""
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.post(
                 LLM_API_URL,
                 headers={
-                    "x-api-key": LLM_API_KEY,
-                    "anthropic-version": "2023-06-01",
+                    "Authorization": f"Bearer {LLM_API_KEY}",
                     "content-type": "application/json",
                 },
                 json={
                     "model": LLM_MODEL,
                     "max_tokens": 500,
-                    "system": SYSTEM_PROMPT,
-                    "messages": [{"role": "user", "content": description}],
+                    "messages": [
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": description},
+                    ],
                 },
             )
             resp.raise_for_status()
             data = resp.json()
 
-            # Extract text from Claude response
-            text = data["content"][0]["text"].strip()
-            # Nettoyage: parfois le LLM enveloppe dans ```json ... ```
+            text = data["choices"][0]["message"]["content"].strip()
             if text.startswith("```"):
                 text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
 
@@ -137,29 +134,25 @@ async def call_llm(description: str) -> AiInsight:
 
 
 def fallback_classify(description: str) -> AiInsight:
-    """Rule-based fallback when LLM is unavailable or returns garbage."""
     desc_lower = description.lower()
-
-    # Simple keyword matching
     rules = [
         (["hydraulic", "engine", "gear", "flap", "pressur", "maintenance"], "mechanical"),
         (["turbulence", "wind", "storm", "ice", "lightning", "weather", "fog"], "weather"),
-        (["medical", "allerg", "faint", "sick", "oxygen", "health"], "pax_medical"),
+        (["medical", "allerg", "faint", "sick", "oxygen", "health", "vomi"], "pax_medical"),
         (["unruly", "intoxicat", "fight", "refus", "disrupt"], "pax_behavior"),
         (["security", "unattended", "threat", "bomb", "suspicious"], "security"),
         (["bird", "strike", "ingestion"], "bird_strike"),
+        (["baggage", "bag", "gate", "ramp", "ground", "delay", "late"], "ground_ops"),
     ]
-
     category = "other"
     for keywords, cat in rules:
         if any(kw in desc_lower for kw in keywords):
             category = cat
             break
-
     return AiInsight(
         normalized_category=category,
         ops_summary=f"[FALLBACK] Incident auto-classified as {category}. Manual review required.",
-        recommended_action="Escalate to duty manager for manual assessment — LLM analysis unavailable.",
+        recommended_action="Escalate to duty manager for manual assessment.",
         confidence_score=0.3,
     )
 
@@ -170,7 +163,6 @@ def fallback_classify(description: str) -> AiInsight:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("OPS Assistant API starting up")
-    # Quick DB connectivity check
     try:
         conn = get_conn()
         conn.close()
@@ -180,11 +172,7 @@ async def lifespan(app: FastAPI):
     yield
     logger.info("OPS Assistant API shutting down")
 
-app = FastAPI(
-    title="Ops Assistant API",
-    version="0.1.0",
-    lifespan=lifespan,
-)
+app = FastAPI(title="Ops Assistant API", version="0.1.0", lifespan=lifespan)
 
 
 # ---------------------------------------------------------------------------
@@ -192,7 +180,6 @@ app = FastAPI(
 # ---------------------------------------------------------------------------
 @app.get("/health")
 async def health():
-    """Health check for Coolify / load balancer."""
     try:
         conn = get_conn()
         conn.close()
@@ -202,41 +189,49 @@ async def health():
 
 
 @app.get("/ops/summary")
-async def ops_summary():
+async def ops_summary(date: Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$")):
     """
-    Dashboard opérationnel :
-    - delayed_flights : vols avec retard > 30 min
-    - incidents_by_route : nb incidents + sévérité moyenne par route
+    Dashboard opérationnel.
+    ?date=YYYY-MM-DD filtre sur une journée. Sans date = toutes les données.
     """
     conn = get_conn()
     try:
         cur = conn.cursor()
 
+        date_filter = ""
+        params = ()
+        if date:
+            date_filter = "AND f.sched_dep_utc::date = %s"
+            params = (date,)
+
         # Requête 1 — Vols retardés > 30 min
-        cur.execute("""
-            SELECT flight_number, origin, destination,
-                   scheduled_departure, actual_departure,
-                   ROUND(EXTRACT(EPOCH FROM (actual_departure - scheduled_departure)) / 60)::INT AS delay_minutes
-            FROM flights
-            WHERE actual_departure IS NOT NULL
-              AND actual_departure > scheduled_departure + INTERVAL '30 minutes'
+        cur.execute(f"""
+            SELECT f.flight_id, f.route,
+                   f.sched_dep_utc, f.actual_dep_utc,
+                   ROUND(EXTRACT(EPOCH FROM (f.actual_dep_utc - f.sched_dep_utc)) / 60)::INT AS delay_minutes
+            FROM flights f
+            WHERE f.actual_dep_utc IS NOT NULL
+              AND f.actual_dep_utc > f.sched_dep_utc + INTERVAL '30 minutes'
+              {date_filter}
             ORDER BY delay_minutes DESC
-        """)
+        """, params)
         delayed = cur.fetchall()
 
         # Requête 2 — Incidents par route
-        cur.execute("""
-            SELECT f.origin, f.destination,
+        cur.execute(f"""
+            SELECT f.route,
                    COUNT(i.id) AS incident_count,
                    ROUND(AVG(i.severity), 1) AS avg_severity
             FROM flights f
             INNER JOIN incidents i ON i.flight_id = f.id
-            GROUP BY f.origin, f.destination
+            WHERE 1=1 {date_filter}
+            GROUP BY f.route
             ORDER BY incident_count DESC, avg_severity DESC
-        """)
+        """, params)
         by_route = cur.fetchall()
 
         return {
+            "date": date or "all",
             "generated_at": datetime.utcnow().isoformat(),
             "delayed_flights": delayed,
             "incidents_by_route": by_route,
@@ -246,66 +241,78 @@ async def ops_summary():
 
 
 @app.post("/ai/analyze", response_model=AnalyzeResponse)
-async def analyze_incident(req: AnalyzeRequest, _key: str = Depends(verify_api_key)):
+async def analyze_flight(
+    flight_id: str = Query(..., description="Flight ID to analyze"),
+    _key: str = Depends(verify_api_key),
+):
     """
-    Analyse un incident via LLM et persiste le résultat.
+    Analyse tous les incidents d'un vol via LLM.
     Protégé par API key (header X-API-Key).
-    Idempotent : si l'incident a déjà un insight, on le retourne.
+    Idempotent : si un incident a déjà un insight, on le retourne.
     """
     conn = get_conn()
     try:
         cur = conn.cursor()
 
-        # Vérifier que l'incident existe
-        cur.execute("SELECT id FROM incidents WHERE id = %s", (str(req.incident_id),))
-        if not cur.fetchone():
-            raise HTTPException(404, detail=f"Incident {req.incident_id} not found")
+        # Vérifier que le vol existe
+        cur.execute("SELECT id FROM flights WHERE flight_id = %s", (flight_id,))
+        flight = cur.fetchone()
+        if not flight:
+            raise HTTPException(404, detail=f"Flight {flight_id} not found")
 
-        # Idempotence : vérifier si déjà analysé
-        cur.execute("SELECT * FROM ai_insights WHERE incident_id = %s", (str(req.incident_id),))
-        existing = cur.fetchone()
-        if existing:
-            return AnalyzeResponse(
-                incident_id=req.incident_id,
-                insight=AiInsight(
+        # Récupérer tous les incidents du vol
+        cur.execute(
+            "SELECT id, incident_id, description FROM incidents WHERE flight_id = %s",
+            (flight["id"],),
+        )
+        incidents = cur.fetchall()
+
+        if not incidents:
+            raise HTTPException(404, detail=f"No incidents found for flight {flight_id}")
+
+        results = []
+        for inc in incidents:
+            # Idempotence : vérifier si déjà analysé
+            cur.execute("SELECT * FROM ai_insights WHERE incident_id = %s", (inc["id"],))
+            existing = cur.fetchone()
+
+            if existing:
+                insight = AiInsight(
                     normalized_category=existing["normalized_category"],
                     ops_summary=existing["ops_summary"],
                     recommended_action=existing["recommended_action"],
                     confidence_score=float(existing["confidence_score"]),
-                ),
-                model_used=existing["model_used"],
-                prompt_version=existing["prompt_version"],
-                analyzed_at=existing["analyzed_at"].isoformat(),
-            )
+                )
+            else:
+                insight = await call_llm(inc["description"])
+                # Persistance
+                cur.execute("""
+                    INSERT INTO ai_insights (incident_id, normalized_category, ops_summary,
+                                             recommended_action, confidence_score, model_used, prompt_version)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (incident_id) DO UPDATE SET
+                        normalized_category = EXCLUDED.normalized_category,
+                        ops_summary = EXCLUDED.ops_summary,
+                        recommended_action = EXCLUDED.recommended_action,
+                        confidence_score = EXCLUDED.confidence_score,
+                        analyzed_at = NOW()
+                """, (
+                    str(inc["id"]), insight.normalized_category, insight.ops_summary,
+                    insight.recommended_action, insight.confidence_score, LLM_MODEL, PROMPT_VERSION,
+                ))
+                conn.commit()
 
-        # Appel LLM
-        insight = await call_llm(req.description)
-
-        # Persistance
-        cur.execute("""
-            INSERT INTO ai_insights (incident_id, normalized_category, ops_summary,
-                                     recommended_action, confidence_score, model_used, prompt_version)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (incident_id) DO UPDATE SET
-                normalized_category = EXCLUDED.normalized_category,
-                ops_summary = EXCLUDED.ops_summary,
-                recommended_action = EXCLUDED.recommended_action,
-                confidence_score = EXCLUDED.confidence_score,
-                analyzed_at = NOW()
-            RETURNING analyzed_at
-        """, (
-            str(req.incident_id), insight.normalized_category, insight.ops_summary,
-            insight.recommended_action, insight.confidence_score, LLM_MODEL, PROMPT_VERSION,
-        ))
-        row = cur.fetchone()
-        conn.commit()
+            results.append(IncidentAnalysis(
+                incident_id=inc["incident_id"],
+                description=inc["description"],
+                insight=insight,
+            ))
 
         return AnalyzeResponse(
-            incident_id=req.incident_id,
-            insight=insight,
+            flight_id=flight_id,
+            insights=results,
             model_used=LLM_MODEL,
-            prompt_version=PROMPT_VERSION,
-            analyzed_at=row["analyzed_at"].isoformat(),
+            analyzed_at=datetime.utcnow().isoformat(),
         )
     finally:
         conn.close()
